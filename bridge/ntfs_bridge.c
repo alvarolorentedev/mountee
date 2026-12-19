@@ -948,11 +948,7 @@ ntfs_bridge_status ntfs_bridge_rename(ntfs_bridge *bridge, const char *from, con
         return NTFS_BRIDGE_ERR_PERM;
     }
 
-    ntfs_inode *dest_dir_ni = open_inode_by_path(bridge, dest_parent, &status);
-    if (!dest_dir_ni) {
-        ntfs_inode_close(src_ni);
-        return status;
-    }
+    ntfs_inode *dest_dir_ni = NULL;
 
     ntfschar *dest_unicode = NULL;
     int dest_length = ntfs_mbstoucs(dest_name, &dest_unicode);
@@ -960,7 +956,6 @@ ntfs_bridge_status ntfs_bridge_rename(ntfs_bridge *bridge, const char *from, con
         status = status_from_errno(errno);
         free(dest_unicode);
         ntfs_inode_close(src_ni);
-        ntfs_inode_close(dest_dir_ni);
         return status;
     }
 
@@ -976,6 +971,13 @@ ntfs_bridge_status ntfs_bridge_rename(ntfs_bridge *bridge, const char *from, con
         goto cleanup;
     }
 
+    /* Resolving the destination can open and cache its parent. Complete
+     * that lookup before taking the directory handle we will modify. */
+    dest_dir_ni = open_inode_by_path(bridge, dest_parent, &status);
+    if (!dest_dir_ni) {
+        if (existing_ni) ntfs_inode_close(existing_ni);
+        goto cleanup;
+    }
     if (existing_ni) {
         if (existing_ni->mft_no == src_ni->mft_no) {
             status = NTFS_BRIDGE_OK;
@@ -987,36 +989,37 @@ ntfs_bridge_status ntfs_bridge_rename(ntfs_bridge *bridge, const char *from, con
             ntfs_inode_close(existing_ni);
             goto cleanup;
         }
-        ntfs_inode *dest_dir_for_delete = open_inode_by_path(bridge, dest_parent, &status);
-        if (!dest_dir_for_delete) {
-            ntfs_inode_close(existing_ni);
-            goto cleanup;
-        }
-        ntfschar *delete_unicode = NULL;
-        int delete_length = ntfs_mbstoucs(dest_name, &delete_unicode);
-        if (delete_length < 0) {
-            status = status_from_errno(errno);
-            free(delete_unicode);
-            ntfs_inode_close(existing_ni);
-            ntfs_inode_close(dest_dir_for_delete);
-            goto cleanup;
-        }
+        /* ntfs_delete consumes both inodes. Do not keep a second copy of
+         * the directory with a stale resident index across the deletion. */
         errno = 0;
-        /* Closes existing_ni and dest_dir_for_delete. */
-        if (ntfs_delete(bridge->volume, to, existing_ni, dest_dir_for_delete,
-                        delete_unicode, (u8)delete_length)) {
+        int removed = ntfs_delete(bridge->volume, to, existing_ni, dest_dir_ni,
+                                  dest_unicode, (u8)dest_length);
+        dest_dir_ni = NULL;
+        if (removed) {
             status = status_from_errno(errno);
-            free(delete_unicode);
             goto cleanup;
         }
-        free(delete_unicode);
+        dest_dir_ni = open_inode_by_path(bridge, dest_parent, &status);
+        if (!dest_dir_ni) {
+            goto cleanup;
+        }
     }
 
     /* Hard-link source into destination. */
     errno = 0;
     if (ntfs_link(src_ni, dest_dir_ni, dest_unicode, (u8)dest_length)) {
         status = status_from_errno(errno);
-        ntfs_inode_close(src_ni);
+        goto cleanup;
+    }
+
+    /* Publish the new directory index before opening the source parent.
+     * For a same-directory rename, closing this handle after ntfs_delete
+     * would overwrite the removal with the earlier two-name index. */
+    uint64_t dest_parent_mft = dest_dir_ni->mft_no;
+    int close_result = ntfs_inode_close(dest_dir_ni);
+    dest_dir_ni = NULL;
+    if (close_result) {
+        status = status_from_errno(errno);
         goto cleanup;
     }
 
@@ -1026,12 +1029,10 @@ ntfs_bridge_status ntfs_bridge_rename(ntfs_bridge *bridge, const char *from, con
         const char *src_name = NULL;
         status = split_parent(from, src_parent, sizeof(src_parent), &src_name);
         if (status != NTFS_BRIDGE_OK) {
-            ntfs_inode_close(src_ni);
             goto rollback;
         }
         ntfs_inode *src_dir_ni = open_inode_by_path(bridge, src_parent, &status);
         if (!src_dir_ni) {
-            ntfs_inode_close(src_ni);
             goto rollback;
         }
         ntfschar *src_unicode = NULL;
@@ -1039,22 +1040,19 @@ ntfs_bridge_status ntfs_bridge_rename(ntfs_bridge *bridge, const char *from, con
         if (src_length < 0) {
             status = status_from_errno(errno);
             free(src_unicode);
-            ntfs_inode_close(src_ni);
             ntfs_inode_close(src_dir_ni);
             goto rollback;
         }
         uint64_t src_mft = src_ni->mft_no;
         uint64_t src_parent_mft = src_dir_ni->mft_no;
-        uint64_t dest_parent_mft = dest_dir_ni->mft_no;
         errno = 0;
         /* Closes src_ni and src_dir_ni. */
         int delete_result = ntfs_delete(bridge->volume, from, src_ni, src_dir_ni,
                                         src_unicode, (u8)src_length);
+        src_ni = NULL;
         if (delete_result) {
-            /* The library can report a failure after the rename has already
-             * committed: closing the source resolves its FILE_NAME through
-             * the destination index, which may not be on disk yet. The
-             * source MFT record is the truth, so verify before failing. */
+            /* A close error can follow a committed rename. Check the
+             * source MFT record before attempting rollback. */
             status = status_from_errno(errno);
             ntfs_inode *verify = ntfs_inode_open(bridge->volume, (MFT_REF)src_mft);
             if (verify) {
@@ -1083,6 +1081,10 @@ rollback: {
          * happen and the caller has to know. */
         ntfs_bridge_status failure = status;
         ntfs_bridge_status rollback_status = NTFS_BRIDGE_OK;
+        if (src_ni) {
+            ntfs_inode_close(src_ni);
+            src_ni = NULL;
+        }
         errno = 0;
         ntfs_inode *rollback_ni = ntfs_pathname_to_inode(bridge->volume, NULL, to);
         ntfs_inode *rollback_dir = open_inode_by_path(bridge, dest_parent, &rollback_status);
@@ -1103,7 +1105,8 @@ rollback: {
 
 cleanup:
     free(dest_unicode);
-    ntfs_inode_close(dest_dir_ni);
+    if (src_ni) ntfs_inode_close(src_ni);
+    if (dest_dir_ni) ntfs_inode_close(dest_dir_ni);
     return status;
 }
 
