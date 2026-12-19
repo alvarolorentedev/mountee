@@ -260,6 +260,50 @@ static void test_hibernated_volume(const char *image)
     }
 }
 
+/* A small subdirectory keeps its index in the directory's own MFT record.
+ * Check enumeration as well as lookup, including after dropping all caches. */
+static void test_resident_rename(const char *image, const char *dir,
+                                 const char *old_name, const char *new_name, bool replace)
+{
+    ntfs_bridge *b = open_expect(image, false, false, false, false, "rename-open");
+    if (!b) return;
+    char from[256], to[256];
+    snprintf(from, sizeof(from), "%s/%s", dir, old_name);
+    snprintf(to, sizeof(to), "%s/%s", dir, new_name);
+    CHECK(ntfs_bridge_create(b, dir, true) == NTFS_BRIDGE_OK, "mkdir %s", dir);
+    CHECK(ntfs_bridge_create(b, from, false) == NTFS_BRIDGE_OK, "create %s", from);
+    size_t written = 0;
+    CHECK(ntfs_bridge_write(b, from, 0, "text", 4, &written) == NTFS_BRIDGE_OK &&
+          written == 4, "write %s", from);
+    if (replace) {
+        CHECK(ntfs_bridge_create(b, to, false) == NTFS_BRIDGE_OK, "create %s", to);
+    }
+    ntfs_bridge_attrs before = {0};
+    CHECK(ntfs_bridge_getattr(b, from, &before) == NTFS_BRIDGE_OK, "stat %s", from);
+    CHECK(ntfs_bridge_rename(b, from, to) == NTFS_BRIDGE_OK, "rename %s", from);
+    for (int reopen = 0; reopen <= 1; ++reopen) {
+        if (reopen) {
+            b = open_expect(image, true, false, false, false, "rename-reopen");
+            if (!b) return;
+        }
+        struct list_context list = {0};
+        ntfs_bridge_attrs after = {0};
+        char data[8];
+        size_t got = 0;
+        CHECK(ntfs_bridge_readdir(b, dir, 0, collect_entry, &list) == NTFS_BRIDGE_OK &&
+              !list_contains(&list, old_name) && list_contains(&list, new_name),
+              "stale or missing directory entry in %s (reopen=%d)", dir, reopen);
+        CHECK(ntfs_bridge_getattr(b, from, &after) == NTFS_BRIDGE_ERR_NOT_FOUND,
+              "old path %s still resolves (reopen=%d)", from, reopen);
+        CHECK(ntfs_bridge_getattr(b, to, &after) == NTFS_BRIDGE_OK &&
+              after.file_id == before.file_id && after.link_count == before.link_count,
+              "identity or link count changed for %s (reopen=%d)", to, reopen);
+        CHECK(ntfs_bridge_read(b, to, 0, data, sizeof(data), &got) == NTFS_BRIDGE_OK &&
+              got == 4 && !memcmp(data, "text", 4), "content %s (reopen=%d)", to, reopen);
+        CHECK(ntfs_bridge_close(b) == NTFS_BRIDGE_OK, "close %s", dir);
+    }
+}
+
 static void test_lookup_rename_statfs(const char *image)
 {
     printf("== lookup/rename/statfs (%s)\n", image);
@@ -546,6 +590,9 @@ int main(int argc, char **argv)
     test_lookup_rename_statfs(argv[4]);
     test_windows_names_case_and_cookies(argv[4]);
     test_large_directory_paging(argv[4]);
+    test_resident_rename(argv[4], "/plain", "before.txt", "before-after.txt", false);
+    test_resident_rename(argv[4], "/unicode", "新建.txt", "改名.txt", false);
+    test_resident_rename(argv[4], "/replace", "old.txt", "new.txt", true);
 
     printf("\n%d checks, %d failures\n", checks, failures);
     if (failures) {
