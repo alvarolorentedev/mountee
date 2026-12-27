@@ -260,6 +260,49 @@ static void test_hibernated_volume(const char *image)
     }
 }
 
+/* Free space must be counted at open, follow allocations, and survive a reopen. */
+static void test_free_space(const char *image)
+{
+    printf("== free space (%s)\n", image);
+    const size_t size = 1024 * 1024;
+    ntfs_bridge_volume_stats before = { 0 }, during = { 0 }, after = { 0 };
+
+    ntfs_bridge *bridge = open_expect(image, false, false, false, false, "space-open");
+    if (!bridge) {
+        return;
+    }
+    CHECK(ntfs_bridge_statfs(bridge, &before) == NTFS_BRIDGE_OK, "statfs before");
+    CHECK(before.free_bytes > before.total_bytes / 2 && before.free_bytes < before.total_bytes,
+          "a nearly empty volume reports its free space (%" PRIu64 " of %" PRIu64 ")",
+          before.free_bytes, before.total_bytes);
+
+    uint8_t *data = malloc(size);
+    fill_pattern(data, size, 0xf4ee);
+    size_t written = 0;
+    CHECK(ntfs_bridge_create(bridge, "/space.bin", false) == NTFS_BRIDGE_OK, "create space.bin");
+    CHECK(ntfs_bridge_write(bridge, "/space.bin", 0, data, size, &written) == NTFS_BRIDGE_OK && written == size,
+          "write space.bin");
+    free(data);
+    CHECK(ntfs_bridge_statfs(bridge, &during) == NTFS_BRIDGE_OK, "statfs after write");
+    CHECK(during.free_bytes + size <= before.free_bytes, "writing 1 MiB uses at least 1 MiB");
+    CHECK(ntfs_bridge_close(bridge) == NTFS_BRIDGE_OK, "close space rw");
+
+    bridge = open_expect(image, true, false, false, false, "space-ro");
+    if (bridge) {
+        CHECK(ntfs_bridge_statfs(bridge, &after) == NTFS_BRIDGE_OK, "statfs read-only");
+        CHECK(after.free_clusters == during.free_clusters, "running count matches the on-disk bitmap");
+        CHECK(ntfs_bridge_close(bridge) == NTFS_BRIDGE_OK, "close space ro");
+    }
+
+    bridge = open_expect(image, false, false, false, false, "space-unlink");
+    if (bridge) {
+        CHECK(ntfs_bridge_unlink(bridge, "/space.bin") == NTFS_BRIDGE_OK, "unlink space.bin");
+        CHECK(ntfs_bridge_statfs(bridge, &after) == NTFS_BRIDGE_OK, "statfs after unlink");
+        CHECK(after.free_bytes >= during.free_bytes + size, "deleting the file returns its space");
+        CHECK(ntfs_bridge_close(bridge) == NTFS_BRIDGE_OK, "close space unlink");
+    }
+}
+
 static void test_lookup_rename_statfs(const char *image)
 {
     printf("== lookup/rename/statfs (%s)\n", image);
@@ -543,6 +586,7 @@ int main(int argc, char **argv)
     test_read_write_cycle(argv[1]);
     test_dirty_volume(argv[2]);
     test_hibernated_volume(argv[3]);
+    test_free_space(argv[4]);
     test_lookup_rename_statfs(argv[4]);
     test_windows_names_case_and_cookies(argv[4]);
     test_large_directory_paging(argv[4]);

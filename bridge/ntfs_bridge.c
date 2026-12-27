@@ -470,6 +470,18 @@ static ntfs_bridge *open_common(const char *name,
         downgraded = !read_only;
     }
 
+    /* libntfs-3g does not count free clusters at mount: until this call the
+     * volume reports zero free space and allocations are not tracked. A writer
+     * needs an accurate count, so a failure here only fails read/write opens. */
+    errno = 0;
+    if (ntfs_volume_get_free_space(volume) && !read_only && !downgraded) {
+        error = errno;
+        ntfs_umount(volume, FALSE);
+        free_wrapper(wrapper);
+        if (status) *status = status_from_errno(error);
+        return NULL;
+    }
+
     /* Windows NTFS resolves names case-insensitively and the extension
      * advertises the same; listings keep the stored case (see readdir).
      * Failure only means the locase table could not be built. */
