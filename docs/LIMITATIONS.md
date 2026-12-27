@@ -3,9 +3,10 @@
 Current, honest limits of Mountee 0.3.3. None of these are silent: unsupported
 operations return `ENOTSUP` rather than a false success.
 
-- **fsync delivery is not independently verified end to end.** Writes use the
-  resource's direct I/O path and the volume syncs on unmount; crash-consistency
-  under power loss has not been fault-injection tested.
+- **fsync does not flush the drive's own cache.** Writes use the resource's
+  direct I/O path, and FSKit offers no cache-flush call for that path, so
+  `fsync` and the sync on unmount return success without one. Data a drive is
+  still holding in its cache can be lost on power failure; eject before unplugging.
 - **Rename cannot refuse `RENAME_SWAP`**: FSKit passes no rename flags (Apple
   bug FB24419773), so a swap request is performed as a destination replace.
 - **POSIX permissions are not mapped** from NTFS security descriptors yet;

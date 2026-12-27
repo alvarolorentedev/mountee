@@ -32,9 +32,10 @@ that should use Mountee.
   read-only. Mountee adds an explicit read/write option for each drive.
 - **No kernel extension or macFUSE.** Mountee uses Apple's FSKit and includes
   the NTFS engine in the app.
-- **Safe by default.** Drives mount read-only unless you choose read/write.
-  Dirty or Windows-hibernated volumes stay read-only, even when you request
-  read/write.
+- **Refuses unsafe writes.** Dirty or Windows-hibernated volumes stay
+  read-only, even when you request read/write. Clean volumes that macOS mounts
+  automatically, such as when you plug in a drive, are read/write; use
+  **Mount Read-Only** in the menu if you do not want that.
 - **A native Mac workflow.** Drives appear in Finder and at `/Volumes`; manage
   mounting, ejecting, and revealing them from the menu bar.
 - **Free and open source.** GPL-3.0, with a pinned, SHA-256-verified ntfs-3g
