@@ -5,10 +5,13 @@
 
 #include "../../bridge/ntfs_bridge.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int failures = 0;
 static int checks = 0;
@@ -257,6 +260,109 @@ static void test_hibernated_volume(const char *image)
     bridge = open_expect(image, true, false, false, true, "hiber-ro-allowed");
     if (bridge) {
         CHECK(ntfs_bridge_close(bridge) == NTFS_BRIDGE_OK, "close hiber explicit ro");
+    }
+}
+
+/* File-backed device whose writes start failing after a set number, and stay
+ * failing, as when a disk goes bad or is unplugged. */
+struct fault_device {
+    int fd;
+    int64_t size;
+    long writes_left; /* negative: never fail */
+    long refused;
+};
+
+static int64_t fault_pread(void *context, void *buffer, uint64_t length, uint64_t offset)
+{
+    return pread(((struct fault_device *)context)->fd, buffer, (size_t)length, (off_t)offset);
+}
+
+static int64_t fault_pwrite(void *context, const void *buffer, uint64_t length, uint64_t offset)
+{
+    struct fault_device *device = context;
+    if (device->writes_left == 0) {
+        device->refused++;
+        errno = EIO;
+        return -1;
+    }
+    if (device->writes_left > 0) {
+        device->writes_left--;
+    }
+    return pwrite(device->fd, buffer, (size_t)length, (off_t)offset);
+}
+
+static int64_t fault_size(void *context)
+{
+    return ((struct fault_device *)context)->size;
+}
+
+static ntfs_bridge *fault_open(struct fault_device *device, const char *image)
+{
+    device->writes_left = -1;
+    device->refused = 0;
+    device->fd = open(image, O_RDWR);
+    CHECK(device->fd >= 0, "open %s", image);
+    if (device->fd < 0) {
+        return NULL;
+    }
+    device->size = lseek(device->fd, 0, SEEK_END);
+    ntfs_bridge_device_ops ops = {
+        .context = device, .pread = fault_pread, .pwrite = fault_pwrite, .device_size = fault_size,
+    };
+    ntfs_bridge_status status = NTFS_BRIDGE_ERR_IO;
+    bool downgraded = false, dirty = false, hibernated = false;
+    ntfs_bridge *bridge = ntfs_bridge_open_device(&ops, "fault", false, &status, &downgraded, &dirty, &hibernated);
+    CHECK(bridge != NULL && !downgraded, "fault device open: %s", ntfs_bridge_strerror(status));
+    if (!bridge) {
+        close(device->fd);
+    }
+    return bridge;
+}
+
+/* An operation may only report success if everything it wrote reached the
+ * device. Fail the 1st, 2nd, 3rd... device write until the operation needs no
+ * more of them; every run that hit a failed write has to return an error. */
+static void test_write_errors_are_reported(const char *image)
+{
+    printf("== write errors are reported (%s)\n", image);
+    static const char *const names[] = { "write", "truncate", "create", "write by inode", "truncate by inode" };
+    for (int operation = 0; operation < 5; operation++) {
+        bool completed = false;
+        for (long budget = 0; budget < 64 && !completed; budget++) {
+            struct fault_device device;
+            ntfs_bridge *bridge = fault_open(&device, image);
+            if (!bridge) {
+                return;
+            }
+            char path[64];
+            snprintf(path, sizeof(path), "/fault-%d-%ld", operation, budget);
+            ntfs_bridge_attrs attrs = { 0 };
+            uint8_t data[8192];
+            fill_pattern(data, sizeof(data), 0xbad);
+            size_t written = 0;
+            if (operation != 2) {
+                CHECK(ntfs_bridge_create(bridge, path, false) == NTFS_BRIDGE_OK, "create %s", path);
+                CHECK(ntfs_bridge_write(bridge, path, 0, "seed", 4, &written) == NTFS_BRIDGE_OK, "seed %s", path);
+                CHECK(ntfs_bridge_getattr(bridge, path, &attrs) == NTFS_BRIDGE_OK, "getattr %s", path);
+            }
+
+            device.writes_left = budget;
+            ntfs_bridge_status status = NTFS_BRIDGE_OK;
+            switch (operation) {
+            case 0: status = ntfs_bridge_write(bridge, path, 0, data, sizeof(data), &written); break;
+            case 1: status = ntfs_bridge_truncate(bridge, path, 100000); break;
+            case 2: status = ntfs_bridge_create(bridge, path, false); break;
+            case 3: status = ntfs_bridge_write_inode(bridge, attrs.file_id, 0, data, sizeof(data), &written); break;
+            case 4: status = ntfs_bridge_truncate_inode(bridge, attrs.file_id, 100000); break;
+            }
+            completed = device.refused == 0;
+            CHECK(completed == (status == NTFS_BRIDGE_OK), "%s with %ld good writes: %ld refused, reported '%s'",
+                  names[operation], budget, device.refused, ntfs_bridge_strerror(status));
+            device.writes_left = -1;
+            ntfs_bridge_close(bridge);
+            close(device.fd);
+        }
+        CHECK(completed, "%s finished within the write budget", names[operation]);
     }
 }
 
@@ -543,6 +649,7 @@ int main(int argc, char **argv)
     test_read_write_cycle(argv[1]);
     test_dirty_volume(argv[2]);
     test_hibernated_volume(argv[3]);
+    test_write_errors_are_reported(argv[1]);
     test_lookup_rename_statfs(argv[4]);
     test_windows_names_case_and_cookies(argv[4]);
     test_large_directory_paging(argv[4]);
