@@ -209,6 +209,18 @@ static ntfs_inode *open_inode_by_id(ntfs_bridge *bridge, uint64_t inode, ntfs_br
     return ni;
 }
 
+/* Closing an inode is what writes its metadata (size, runlist, timestamps), so
+ * an operation that modified it has not succeeded until the close has. An
+ * earlier failure takes precedence over the close error. */
+static ntfs_bridge_status close_modified_inode(ntfs_inode *ni, ntfs_bridge_status status)
+{
+    errno = 0;
+    if (ntfs_inode_close(ni) && status == NTFS_BRIDGE_OK) {
+        return status_from_errno(errno);
+    }
+    return status;
+}
+
 static bool unsupported_shape(const ntfs_inode *ni)
 {
     unsigned long flags = (unsigned long)ni->flags;
@@ -845,8 +857,7 @@ ntfs_bridge_status ntfs_bridge_create(ntfs_bridge *bridge, const char *path, boo
         status = NTFS_BRIDGE_OK;
     }
     free(unicode);
-    ntfs_inode_close(dir_ni);
-    return status;
+    return close_modified_inode(dir_ni, status);
 }
 
 ntfs_bridge_status ntfs_bridge_unlink(ntfs_bridge *bridge, const char *path)
@@ -1260,8 +1271,7 @@ ntfs_bridge_status ntfs_bridge_write_inode(ntfs_bridge *bridge, uint64_t inode, 
         return status;
     }
     status = write_inode_core(bridge, ni, offset, buffer, length, out_written);
-    ntfs_inode_close(ni);
-    return status;
+    return close_modified_inode(ni, status);
 }
 
 ntfs_bridge_status ntfs_bridge_truncate_inode(ntfs_bridge *bridge, uint64_t inode, uint64_t size)
@@ -1275,8 +1285,7 @@ ntfs_bridge_status ntfs_bridge_truncate_inode(ntfs_bridge *bridge, uint64_t inod
         return status;
     }
     status = truncate_inode_core(bridge, ni, size);
-    ntfs_inode_close(ni);
-    return status;
+    return close_modified_inode(ni, status);
 }
 
 static struct timespec ns_to_timespec(int64_t ns)
@@ -1355,8 +1364,7 @@ ntfs_bridge_status ntfs_bridge_write(ntfs_bridge *bridge, const char *path, uint
         return status;
     }
     status = write_inode_core(bridge, ni, offset, buffer, length, out_written);
-    ntfs_inode_close(ni);
-    return status;
+    return close_modified_inode(ni, status);
 }
 
 ntfs_bridge_status ntfs_bridge_truncate(ntfs_bridge *bridge, const char *path, uint64_t size)
@@ -1373,8 +1381,7 @@ ntfs_bridge_status ntfs_bridge_truncate(ntfs_bridge *bridge, const char *path, u
         return status;
     }
     status = truncate_inode_core(bridge, ni, size);
-    ntfs_inode_close(ni);
-    return status;
+    return close_modified_inode(ni, status);
 }
 
 /* MARK: - fixtures */
